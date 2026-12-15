@@ -1,0 +1,7 @@
+*.class
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+.DS_Store
+match.json
