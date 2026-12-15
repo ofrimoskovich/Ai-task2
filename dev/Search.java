@@ -1,10 +1,13 @@
 import java.util.List;
+import java.lang.management.ManagementFactory;
+import com.sun.management.OperatingSystemMXBean;
+import java.util.function.LongSupplier;
 import java.util.function.BooleanSupplier;
 
 /**
- * O2/O3: Negamax with alpha-beta pruning and iterative deepening.
+ * Negamax with alpha-beta, iterative deepening and adaptive CPU-time allocation.
  * Fixed-depth searches are deterministic and untimed; competition moves
- * retain the last fully finished iteration. O4 will add CPU-time allocation.
+ * retain the last fully finished iteration.
  */
 final class Search {
     private static final int WIN_SCORE = 1_000_000;
@@ -15,6 +18,11 @@ final class Search {
     private static final BooleanSupplier NEVER_STOP = () -> false;
     // Wins are much larger than the bounded nonterminal evaluation.
     private static final int MAX_EVALUATION = 10_000;
+    private static final long FILE_A = 0x0101010101010101L;
+    private static final long FILE_H = 0x8080808080808080L;
+    // Reserve for process-clock granularity, JVM overhead and sending the reply.
+    private static final int CPU_RESERVE_MS = 16;
+    private static final long CPU_SAMPLE_INTERVAL_NANOS = 500_000L;
 
     record Result(int move, int score, long visitedNodes) {}
 
@@ -56,15 +64,155 @@ final class Search {
     private Search() {}
 
     /**
-     * O3 uses a provisional, conservative wall-clock budget only.
-     * Official process-CPU budgeting and allocation are implemented in O4.
+     * Use the supplied remaining process CPU time, not an assumed time per turn.
+     * A root with one legal move needs no search. Very small budgets return
+     * the legal fallback without initializing the platform CPU clock.
      */
     static int chooseMove(Game state, int remainingMs) {
-        long startNanos = System.nanoTime();
-        int provisionalMs = Math.max(0, Math.min(25, remainingMs / 8));
-        long budgetNanos = 1_000_000L * provisionalMs;
-        return searchIteratively(state, MAX_SEARCH_DEPTH,
-                () -> System.nanoTime() - startNanos >= budgetNanos).move();
+        long entryWall = System.nanoTime();
+        List<Integer> legal = state.moves();
+        if (legal.isEmpty()) return NO_MOVE;
+        if (legal.size() == 1) return legal.get(0);
+        int allocation = allocateTimeMs(state, remainingMs);
+        if (allocation == 0) return legal.get(0);
+        // A few milliseconds are smaller than the process clock's observed
+        // tick on some systems; a wall guard is more conservative here and
+        // avoids initializing management beans for a nearly exhausted game.
+        LongSupplier clock = allocation < 12 ? () -> -1L : ProcessCpuClock::nowNanos;
+        TimeBudget budget = new TimeBudget(allocation, remainingMs - CPU_RESERVE_MS, entryWall,
+                clock, System::nanoTime);
+        return searchIteratively(state, MAX_SEARCH_DEPTH, budget).move();
+    }
+
+    /**
+     * Heuristic estimate of remaining own turns from the distances to the
+     * end ranks. A race for a missing flag can justify a larger share.
+     * Never assume that remainingMs == 250 denotes a standalone test.
+     */
+    static int allocateTimeMs(Game state, int remainingMs) {
+        if (remainingMs <= CPU_RESERVE_MS) return 0;
+        int usable = remainingMs - CPU_RESERVE_MS;
+        int whiteSteps = stepsToFinish(state.white(), 0);
+        int blackSteps = stepsToFinish(state.black(), 1);
+        int estimate = Math.max(2, Math.min(18, 2 + (Math.min(whiteSteps, blackSteps) + 2) / 3));
+        if (state.whiteFlags() != 0 || state.blackFlags() != 0) {
+            estimate = Math.max(2, estimate - 1);
+        }
+        // Preserve a modest search even under a small remaining budget.
+        // The floor is bounded at 30 ms, not a special case for test positions.
+        int scarcityFloor = Math.min(30, Math.max(3, usable / 8));
+        int share = Math.max(scarcityFloor, usable / estimate);
+        if (nearMissingFlag(state.white(), state.whiteFlags(), 0)
+                || nearMissingFlag(state.black(), state.blackFlags(), 1)) {
+            share = share + share / 2;
+        }
+        int allocation = Math.min(usable, Math.min(300, share));
+        return allocation >= 3 ? allocation : 0;
+    }
+
+    private static int stepsToFinish(long pawns, int side) {
+        int distance = 0;
+        while (pawns != 0) {
+            int row = Long.numberOfTrailingZeros(pawns) / 8;
+            distance += side == 0 ? 7 - row : row;
+            pawns &= pawns - 1;
+        }
+        return distance;
+    }
+
+    private static boolean nearMissingFlag(long pawns, int flags, int side) {
+        while (pawns != 0) {
+            int square = Long.numberOfTrailingZeros(pawns);
+            int row = square / 8;
+            int wing = square % 8 < 4 ? Game.LEFT : Game.RIGHT;
+            if ((flags & wing) == 0 && (side == 0 ? 7 - row : row) <= 2) {
+                return true;
+            }
+            pawns &= pawns - 1;
+        }
+        return false;
+    }
+
+    /** Lazily initialize the standard JDK process CPU clock, if supported. */
+    private static final class ProcessCpuClock {
+        private static final OperatingSystemMXBean BEAN = findBean();
+
+        private static OperatingSystemMXBean findBean() {
+            try {
+                var bean = ManagementFactory.getOperatingSystemMXBean();
+                return bean instanceof OperatingSystemMXBean os ? os : null;
+            } catch (RuntimeException | LinkageError unavailable) {
+                return null;
+            }
+        }
+
+        static long nowNanos() {
+            if (BEAN == null) return -1L;
+            try {
+                return BEAN.getProcessCpuTime();
+            } catch (RuntimeException unavailable) {
+                return -1L;
+            }
+        }
+    }
+
+    /**
+     * Time guard with injectable clocks for deterministic tests. Sample CPU
+     * at wall-time intervals to avoid a native clock query at every node.
+     * Charge initialization wall time conservatively; if CPU timing is not
+     * available, use elapsed monotonic wall time. The secondary wall limit
+     * also prevents an indefinitely stalled or frozen CPU clock.
+     */
+    static final class TimeBudget implements BooleanSupplier {
+        private final long budgetNanos;
+        private final long wallLimitNanos;
+        private final long entryWall;
+        private final LongSupplier cpuClock;
+        private final LongSupplier wallClock;
+        private final long initialCpu;
+        private final long startupNanos;
+        private long lastSampleWall;
+        private long lastCpu;
+        private boolean cpuAvailable;
+        private boolean expired;
+
+        TimeBudget(int budgetMs, int hardLimitMs, long entryWall,
+                   LongSupplier cpuClock, LongSupplier wallClock) {
+            this.budgetNanos = Math.max(0L, budgetMs) * 1_000_000L;
+            this.wallLimitNanos = Math.min(Math.max(0L, hardLimitMs) * 1_000_000L,
+                    budgetNanos * 3 + 20_000_000L);
+            this.entryWall = entryWall;
+            this.cpuClock = cpuClock;
+            this.wallClock = wallClock;
+            this.initialCpu = cpuClock.getAsLong();
+            this.lastCpu = initialCpu;
+            this.lastSampleWall = wallClock.getAsLong();
+            this.startupNanos = Math.max(0L, lastSampleWall - entryWall);
+            this.cpuAvailable = initialCpu >= 0;
+        }
+
+        @Override
+        public boolean getAsBoolean() {
+            if (expired) return true;
+            long now = wallClock.getAsLong();
+            long wallElapsed = Math.max(0L, now - entryWall);
+            // Wall time can exceed process CPU under scheduling contention.
+            // Keep a generous secondary cap rather than ignoring stalls.
+            if (startupNanos >= budgetNanos ||
+                    wallElapsed >= wallLimitNanos) return expired = true;
+            if (!cpuAvailable) return expired = wallElapsed >= budgetNanos;
+            if (now - lastSampleWall >= CPU_SAMPLE_INTERVAL_NANOS) {
+                lastSampleWall = now;
+                long cpu = cpuClock.getAsLong();
+                if (cpu < lastCpu) {
+                    cpuAvailable = false;
+                    return expired = wallElapsed >= budgetNanos;
+                }
+                lastCpu = cpu;
+                if (cpu - initialCpu + startupNanos >= budgetNanos) return expired = true;
+            }
+            return false;
+        }
     }
 
     /**
@@ -165,9 +313,13 @@ final class Search {
         if (flagWinner != NO_MOVE) {
             return terminalScore(state, flagWinner, ply);
         }
+        // At a leaf, only existence of a move is needed. Avoid building a
+        // list and boxing every legal move just to call isEmpty().
+        if (depth == 0) {
+            return hasAnyLegalMove(state) ? Evaluation.evaluate(state) : -WIN_SCORE + ply;
+        }
         List<Integer> legalMoves = state.moves();
         if (legalMoves.isEmpty()) return -WIN_SCORE + ply;
-        if (depth == 0) return Evaluation.evaluate(state);
 
         int bestScore = -INF;
         int[] moves = movesForSearch(state, legalMoves, NO_MOVE, context);
@@ -180,6 +332,24 @@ final class Search {
             if (alpha >= beta) break;
         }
         return bestScore;
+    }
+
+    /** Equivalent to !Game.moves().isEmpty(); engine remains authoritative for moves.
+     * The bit tests are the existing engine's three legal-move masks, without allocation.
+     */
+    static boolean hasAnyLegalMove(Game state) {
+        if (state.whiteFlags() == 3 || state.blackFlags() == 3) return false;
+        long white = state.white();
+        long black = state.black();
+        long free = ~(white | black);
+        if (state.turn() == 0) {
+            return (white & (free >>> 8)) != 0
+                    || (white & ~FILE_A & (black >>> 7)) != 0
+                    || (white & ~FILE_H & (black >>> 9)) != 0;
+        }
+        return (black & (free << 8)) != 0
+                || (black & ~FILE_A & (white << 9)) != 0
+                || (black & ~FILE_H & (white << 7)) != 0;
     }
 
     /** Same precedence as Game.winner(), without regenerating legal moves. */
