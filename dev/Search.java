@@ -1,33 +1,116 @@
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
- * O2: deterministic fixed-depth Negamax with alpha-beta pruning.
- * Scores are always relative to the side to move. Iterative deepening
- * and CPU-time allocation are separate O3/O4 tasks.
+ * O2/O3: Negamax with alpha-beta pruning and iterative deepening.
+ * Fixed-depth searches are deterministic and untimed; competition moves
+ * retain the last fully finished iteration. O4 will add CPU-time allocation.
  */
 final class Search {
     private static final int WIN_SCORE = 1_000_000;
     private static final int INF = 2_000_000;
     private static final int NO_MOVE = -1;
-    private static final int STARTER_DEPTH = 2;
+    // Every legal move advances a pawn; even the full game is finite.
+    private static final int MAX_SEARCH_DEPTH = 96;
+    private static final BooleanSupplier NEVER_STOP = () -> false;
+    // Wins are much larger than the bounded nonterminal evaluation.
+    private static final int MAX_EVALUATION = 10_000;
 
     record Result(int move, int score, long visitedNodes) {}
+
+    /**
+     * Internal O3 test/diagnostic outcome. When completedDepth is 0 in a
+     * nonterminal position, score is a placeholder and move is the legal fallback.
+     * visitedNodes includes work in the cancelled iteration, if any.
+     */
+    record IterativeResult(int move, int completedDepth, int score, long visitedNodes) {}
+
+    private static final class SearchCancelled extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        SearchCancelled() {
+            super(null, null, false, false);
+        }
+    }
 
     /** Per-search state, so node counts cannot leak between calls. */
     private static final class SearchContext {
         final boolean useMoveOrdering;
+        final BooleanSupplier stopRequested;
         long visitedNodes;
 
-        SearchContext(boolean useMoveOrdering) {
+        SearchContext(boolean useMoveOrdering, BooleanSupplier stopRequested) {
             this.useMoveOrdering = useMoveOrdering;
+            this.stopRequested = stopRequested;
+        }
+
+        void checkCancelled() {
+            if (stopRequested.getAsBoolean()) throw new SearchCancelled();
+        }
+
+        void enterNode() {
+            checkCancelled();
+            visitedNodes++;
         }
     }
 
     private Search() {}
 
-    /** Temporary fixed-depth entry point; remainingMs will be enforced in O4. */
+    /**
+     * O3 uses a provisional, conservative wall-clock budget only.
+     * Official process-CPU budgeting and allocation are implemented in O4.
+     */
     static int chooseMove(Game state, int remainingMs) {
-        return searchAtDepth(state, STARTER_DEPTH, false).move();
+        long startNanos = System.nanoTime();
+        int provisionalMs = Math.max(0, Math.min(25, remainingMs / 8));
+        long budgetNanos = 1_000_000L * provisionalMs;
+        return searchIteratively(state, MAX_SEARCH_DEPTH,
+                () -> System.nanoTime() - startNanos >= budgetNanos).move();
+    }
+
+    /**
+     * Testable iterative deepening driver. The stop callback can be a clock
+     * check in production or a deterministic cancellation trigger in tests.
+     * Only completed results may replace the fallback/previous best move.
+     */
+    static IterativeResult searchIteratively(Game state, int maxDepth,
+                                             BooleanSupplier stopRequested) {
+        if (maxDepth < 1) throw new IllegalArgumentException("maxDepth must be positive");
+        if (stopRequested == null) throw new IllegalArgumentException("stopRequested is null");
+
+        int winner = flagWinner(state);
+        if (winner != NO_MOVE) {
+            return new IterativeResult(NO_MOVE, 0, terminalScore(state, winner, 0), 0);
+        }
+        List<Integer> legalMoves = state.moves();
+        if (legalMoves.isEmpty()) return new IterativeResult(NO_MOVE, 0, -WIN_SCORE, 0);
+
+        int bestMove = legalMoves.get(0);
+        int bestScore = 0;
+        int completedDepth = 0;
+        long totalNodes = 0;
+        int depthLimit = Math.min(maxDepth, MAX_SEARCH_DEPTH);
+        for (int depth = 1; depth <= depthLimit; depth++) {
+            SearchContext context = new SearchContext(true, stopRequested);
+            try {
+                int preferredMove = completedDepth == 0 ? NO_MOVE : bestMove;
+                Result candidate = searchRoot(state, depth, preferredMove, context);
+                // The entire root search must have returned before adoption.
+                context.checkCancelled();
+                bestMove = candidate.move();
+                bestScore = candidate.score();
+                completedDepth = depth;
+            } catch (SearchCancelled cancelled) {
+                // A cutoff returns no partial score: keep the previous result.
+                break;
+            } finally {
+                totalNodes += context.visitedNodes;
+            }
+
+            // A score above the heuristic bound represents a proven positive
+            // terminal outcome. Do not stop early for a merely favorable state.
+            if (bestScore > MAX_EVALUATION && bestScore >= WIN_SCORE - depth) break;
+        }
+        return new IterativeResult(bestMove, completedDepth, bestScore, totalNodes);
     }
 
     /**
@@ -36,12 +119,12 @@ final class Search {
      */
     static Result searchAtDepth(Game state, int depth, boolean useMoveOrdering) {
         if (depth < 1) throw new IllegalArgumentException("depth must be positive");
-        return searchRoot(state, depth, NO_MOVE, new SearchContext(useMoveOrdering));
+        return searchRoot(state, depth, NO_MOVE, new SearchContext(useMoveOrdering, NEVER_STOP));
     }
 
     private static Result searchRoot(Game state, int depth, int preferredMove,
                                      SearchContext context) {
-        context.visitedNodes++;
+        context.enterNode();
         int flagWinner = flagWinner(state);
         if (flagWinner != NO_MOVE) {
             return new Result(NO_MOVE, terminalScore(state, flagWinner, 0),
@@ -75,7 +158,7 @@ final class Search {
 
     private static int negamax(Game state, int depth, int alpha, int beta,
                                int ply, SearchContext context) {
-        context.visitedNodes++;
+        context.enterNode();
 
         // Terminal states must be scored before the depth cutoff, even at depth 0.
         int flagWinner = flagWinner(state);
