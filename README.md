@@ -14,26 +14,28 @@ python practice.py replay match.json 1
 
 Use `python3` if necessary. The local check validates legal moves and self-play; official CPU timing is checked separately. The match runs eight games from four training positions, with both colors.
 
-## Shared development (O1)
+## Shared development (O1–O3)
 
 - Ofri owns `dev/Search.java` and `dev/Agent.java`.
 - Lior owns `dev/Evaluation.java` after the shared O1 commit.
 - Do not edit the original engine or runner. Do not edit the generated submission during parallel development.
-- O1 uses the original material/flag evaluation and deterministic fixed-depth reference search. Move ordering only promotes a legal preferred move; CPU timing is not implemented. This is not the final submission.
+- O2 implements fixed-depth Negamax with alpha-beta pruning and terminal scoring. O3 uses iterative deepening, the previous completed best move and a legal fallback. The current material/flag evaluation and move ordering are still the O1 placeholders. O3 uses a provisional wall-clock budget; official process-CPU allocation is an O4 task. This is not the final submission.
 
 Compile and run the common contract checks from the repository root with JDK 21:
 
 ```bash
 mkdir -p build
-javac -encoding UTF-8 -d build java/Game.java java/Runner.java dev/Agent.java dev/Search.java dev/Evaluation.java tests/ContractSmokeTest.java
+javac -encoding UTF-8 -d build java/Game.java java/Runner.java dev/Agent.java dev/Search.java dev/Evaluation.java tests/ContractSmokeTest.java tests/SearchTest.java tests/IterativeDeepeningTest.java
 java -ea -cp build ContractSmokeTest
+java -ea -cp build SearchTest
+java -ea -cp build IterativeDeepeningTest
 java -cp build Runner --check
 ```
 
 `Evaluation.evaluate(Game)` scores a nonterminal state from the side-to-move perspective, in [-10000, 10000]. `Evaluation.orderMoves(Game, List<Integer>, int)` returns an exact permutation without mutating the list; put a legal preferred move first, or pass -1 for no preference.
 `Search.searchAtDepth(Game, int, boolean)` returns `Search.Result(move, score, visitedNodes)`; valid depth is at least 1. The result includes the root in visitedNodes. `Search.chooseMove(Game, int)` returns a legal move, or -1 when none exists. `Agent.chooseMove(Game, int)` is the public entry point.
 
-Lior should branch from the completed O1 commit on `ofri`, not from the current `main`. The full SearchTest and EvaluationTest, build script, timing, and experiments are subsequent tasks. The `my/Agent.java` practice commands above still run the original starter agent until the consolidated file is generated.
+Lior should branch from the updated `main` after the shared PR is merged (or from the exact O1 commit `5f5b2bfb81dd08b3566a9888ea1690f799ef0aaf` if starting before merge). Do not edit Search or Agent on Lior's branch. Search correctness and iterative cancellation checks are present; full timing and Evaluation tests, the build script, and final experiments remain subsequent tasks. The `my/Agent.java` practice commands above still run the original starter agent until the consolidated file is generated.
 
 ## Course constraints
 
