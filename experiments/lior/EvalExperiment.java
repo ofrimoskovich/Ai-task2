@@ -216,16 +216,18 @@ public final class EvalExperiment {
         int a6a7 = (40 << 6) | 48;
         int scoreH6H7Right = -Evaluation.evaluate(needRight.play(h6h7));
         int scoreA6A7Right = -Evaluation.evaluate(needRight.play(a6a7));
+        int v0Right = chooseV0(needRight);
         Search.Result rRight = Search.searchAtDepth(needRight, 2, true);
-        System.out.printf("whiteFlags=1 (LEFT owned, RIGHT missing): eval(h6->h7)=%d, eval(a6->a7)=%d, V2_choice=%s%n",
-                scoreH6H7Right, scoreA6A7Right, Game.notation(rRight.move()));
+        System.out.printf("whiteFlags=1 (LEFT owned, RIGHT missing): eval(h6->h7)=%d, eval(a6->a7)=%d, V0_choice=%s, V2_choice=%s%n",
+                scoreH6H7Right, scoreA6A7Right, Game.notation(v0Right), Game.notation(rRight.move()));
 
         Game needLeft = new Game(white, black, Game.RIGHT, Game.RIGHT, 0);
         int scoreA6A7Left = -Evaluation.evaluate(needLeft.play(a6a7));
         int scoreH6H7Left = -Evaluation.evaluate(needLeft.play(h6h7));
+        int v0Left = chooseV0(needLeft);
         Search.Result rLeft = Search.searchAtDepth(needLeft, 2, true);
-        System.out.printf("whiteFlags=2 (RIGHT owned, LEFT missing): eval(a6->a7)=%d, eval(h6->h7)=%d, V2_choice=%s%n",
-                scoreA6A7Left, scoreH6H7Left, Game.notation(rLeft.move()));
+        System.out.printf("whiteFlags=2 (RIGHT owned, LEFT missing): eval(a6->a7)=%d, eval(h6->h7)=%d, V0_choice=%s, V2_choice=%s%n",
+                scoreA6A7Left, scoreH6H7Left, Game.notation(v0Left), Game.notation(rLeft.move()));
     }
 
     public static void main(String[] args) {
