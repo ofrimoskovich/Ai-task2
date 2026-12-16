@@ -132,9 +132,9 @@ public final class EvaluationTest {
         int whiteScoreBeforeRepeat = Evaluation.evaluate(beforeRepeatFlag);
         int whiteScoreAfterRepeat = -Evaluation.evaluate(afterRepeatFlag);
         int newFlagDelta = whiteScoreAfterNewFlag - whiteScoreBefore;
-            int repeatFlagDelta = whiteScoreAfterRepeat - whiteScoreBeforeRepeat;
+        int repeatFlagDelta = whiteScoreAfterRepeat - whiteScoreBeforeRepeat;
         check(newFlagDelta > 0 && repeatFlagDelta < 0 && newFlagDelta > repeatFlagDelta,
-             "new flag move yields a positive gain while repeat flag move yields a loss");
+                "new flag move yields a positive gain while repeat flag move yields a loss");
 
         // Advancement monotonicity (same front, no captures/threats, constant mobility).
         int prev = Integer.MIN_VALUE;
@@ -191,6 +191,61 @@ public final class EvaluationTest {
         check(Evaluation.evaluate(leftCross) > Evaluation.evaluate(leftBorder)
                         && Evaluation.evaluate(leftBorder) > Evaluation.evaluate(leftNone),
                 "empty missing LEFT front ranks e->d crossover capture > border file e > no border pawn");
+
+        // Rank-aware border check: White rank 7 (d7/e7) and Black rank 2 (d2/e2) cannot cross
+        // because opponent pawns never occupy the promotion rank; they must score the same as
+        // a non-border pawn (-5), unlike rank 6 / rank 3 border pawns (-3).
+        Game wD7 = state(0, Game.LEFT, Game.RIGHT, pieces("d7"), pieces("g6"));
+        Game wA7 = state(0, Game.LEFT, Game.RIGHT, pieces("a7"), pieces("g6"));
+        Game wD6 = state(0, Game.LEFT, Game.RIGHT, pieces("d6"), pieces("g6"));
+        Game wA6 = state(0, Game.LEFT, Game.RIGHT, pieces("a6"), pieces("g6"));
+        check(Evaluation.evaluate(wD7) == Evaluation.evaluate(wA7),
+                "White d7 cannot cross into empty RIGHT front (scored same as non-border a7)");
+        check(Evaluation.evaluate(wD6) > Evaluation.evaluate(wA6),
+                "White d6 retains potential-crossover advantage over a6 for empty RIGHT front");
+
+        // Mirror file: White e7 vs h7 (empty missing LEFT front).
+        check(Evaluation.evaluate(mirrorFiles(wD7)) == Evaluation.evaluate(mirrorFiles(wA7)),
+                "White e7 cannot cross into empty LEFT front (scored same as non-border h7)");
+        check(Evaluation.evaluate(mirrorFiles(wD6)) > Evaluation.evaluate(mirrorFiles(wA6)),
+                "White e6 retains potential-crossover advantage over h6 for empty LEFT front");
+
+        // Mirror color: Black d2 vs a2 (empty missing RIGHT front).
+        check(Evaluation.evaluate(mirrorColors(wD7)) == Evaluation.evaluate(mirrorColors(wA7)),
+                "Black d2 cannot cross into empty RIGHT front (scored same as non-border a2)");
+        check(Evaluation.evaluate(mirrorColors(wD6)) > Evaluation.evaluate(mirrorColors(wA6)),
+                "Black d3 retains potential-crossover advantage over a3 for empty RIGHT front");
+
+        // Mirror color + file: Black e2 vs h2 (empty missing LEFT front).
+        check(Evaluation.evaluate(mirrorFiles(mirrorColors(wD7))) == Evaluation.evaluate(mirrorFiles(mirrorColors(wA7))),
+                "Black e2 cannot cross into empty LEFT front (scored same as non-border h2)");
+        check(Evaluation.evaluate(mirrorFiles(mirrorColors(wD6))) > Evaluation.evaluate(mirrorFiles(mirrorColors(wA6))),
+                "Black e3 retains potential-crossover advantage over h3 for empty LEFT front");
+
+        // Reachable regression from PR review: White b5,b6,d7 vs Black c3,d3,f4,h3,h5; d7d8 gains LEFT flag.
+        Game reachableD7 = new Game(2254007426875392L, 550301859840L, 0, 0, 0);
+        int beforeD7D8 = Evaluation.evaluate(reachableD7);
+        int afterD7D8 = -Evaluation.evaluate(reachableD7.play(move("d7", "d8")));
+        check(afterD7D8 > beforeD7D8,
+                "reachable d7d8 new-flag promotion improves White evaluation after rank-7 border fix");
+
+        Game reachableE7 = mirrorFiles(reachableD7);
+        int beforeE7E8 = Evaluation.evaluate(reachableE7);
+        int afterE7E8 = -Evaluation.evaluate(reachableE7.play(move("e7", "e8")));
+        check(afterE7E8 == afterD7D8 && beforeE7E8 == beforeD7D8 && afterE7E8 > beforeE7E8,
+                "mirrored e7e8 new-flag promotion matches d7d8 and improves White evaluation");
+
+        Game reachableD2 = mirrorColors(reachableD7);
+        int beforeD2D1 = Evaluation.evaluate(reachableD2);
+        int afterD2D1 = -Evaluation.evaluate(reachableD2.play(move("d2", "d1")));
+        check(afterD2D1 == afterD7D8 && beforeD2D1 == beforeD7D8 && afterD2D1 > beforeD2D1,
+                "mirrored Black d2d1 new-flag promotion matches d7d8 and improves Black evaluation");
+
+        Game reachableE2 = mirrorFiles(reachableD2);
+        int beforeE2E1 = Evaluation.evaluate(reachableE2);
+        int afterE2E1 = -Evaluation.evaluate(reachableE2.play(move("e2", "e1")));
+        check(afterE2E1 == afterD7D8 && beforeE2E1 == beforeD7D8 && afterE2E1 > beforeE2E1,
+                "mirrored Black e2e1 new-flag promotion matches d7d8 and improves Black evaluation");
     }
 
     /** 3. Color symmetry, horizontal symmetry, and exact turn-flip sign negation. */
