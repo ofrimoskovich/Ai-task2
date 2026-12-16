@@ -25,13 +25,13 @@ final class Evaluation {
     private static final long RANK_2 = 0x000000000000FF00L;
     private static final long RANK_7 = 0x00FF000000000000L;
 
-    // Tuned feature weights (refined as a design objective so typical new-flag promotions outweigh losing the pawn).
+    // Final weights selected by paired fixed-depth and CPU-budget experiments (experiments/final).
     private static final int W_MATERIAL = 100;
-    private static final int W_FLAGS = 650;
-    private static final int W_ADVANCEMENT = 4;
-    private static final int W_MISSING_FRONT = 45;
-    private static final int W_MOBILITY = 5;
-    private static final int W_THREAT = 15;
+    private static final int W_FLAGS = 500;
+    private static final int W_ADVANCEMENT = 3;
+    private static final int W_MISSING_FRONT = 35;
+    private static final int W_MOBILITY = 8;
+    private static final int W_THREAT = 20;
 
     // Move-ordering priority tiers (higher is searched first).
     private static final int PRIO_WIN = 600_000;

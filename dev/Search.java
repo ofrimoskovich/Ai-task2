@@ -18,6 +18,57 @@ final class Search {
     private static final BooleanSupplier NEVER_STOP = () -> false;
     // Wins are much larger than the bounded nonterminal evaluation.
     private static final int MAX_EVALUATION = 10_000;
+    // AI5: a bounded transposition table + previous-iteration aspiration window.
+    private static final int ASPIRATION_WINDOW = 120;
+    private static final int TT_BITS = 16;
+    private static final int EXACT = 1, LOWER = 2, UPPER = 3;
+
+    /**
+     * Direct-mapped, collision-checked table. Only equal-depth, equal-ply
+     * entries may affect scores: heuristic horizons and mate distance matter.
+     * Shallower entries supply a move only. Epochs isolate independent roots.
+     * The competition adapter calls chooseMove serially; no background work.
+     */
+    private static final class Transpositions {
+        private static final int SIZE = 1 << TT_BITS;
+        final long[] white = new long[SIZE], black = new long[SIZE];
+        final int[] tag = new int[SIZE], epoch = new int[SIZE], depth = new int[SIZE],
+                ply = new int[SIZE], score = new int[SIZE], move = new int[SIZE], bound = new int[SIZE];
+        int generation;
+        void begin() {
+            if (++generation == 0) {
+                java.util.Arrays.fill(epoch, 0);
+                generation = 1;
+            }
+        }
+        static int metadata(Game s) {
+            return s.whiteFlags() | (s.blackFlags() << 2) | (s.turn() << 4);
+        }
+        static int index(Game s) {
+            long x = s.white() * 0x9e3779b97f4a7c15L
+                    ^ Long.rotateLeft(s.black() * 0xc2b2ae3d27d4eb4fL, 23)
+                    ^ (metadata(s) * 0x165667b19e3779f9L);
+            x ^= x >>> 33;
+            x *= 0xff51afd7ed558ccdL;
+            return (int) (x ^ (x >>> 32)) & (SIZE - 1);
+        }
+        boolean matches(Game s, int i) {
+            return epoch[i] == generation && white[i] == s.white()
+                    && black[i] == s.black() && tag[i] == metadata(s);
+        }
+        void save(Game s, int i, int d, int p, int value, int bestMove, int kind) {
+            // Prefer a deeper result for a matching position; different positions
+            // may replace it (no correctness dependence on a cache hit).
+            if (matches(s, i) && depth[i] > d) return;
+            white[i] = s.white(); black[i] = s.black(); tag[i] = metadata(s);
+            depth[i] = d; ply[i] = p; score[i] = value;
+            move[i] = bestMove; bound[i] = kind; epoch[i] = generation;
+        }
+    }
+    // Lazy allocation, reused across sequential turns without retaining usable entries.
+    private static final class TableHolder {
+        static final Transpositions TABLE = new Transpositions();
+    }
     private static final long FILE_A = 0x0101010101010101L;
     private static final long FILE_H = 0x8080808080808080L;
     // Reserve for process-clock granularity, JVM overhead and sending the reply.
@@ -44,11 +95,16 @@ final class Search {
     private static final class SearchContext {
         final boolean useMoveOrdering;
         final BooleanSupplier stopRequested;
+        final Transpositions table;
         long visitedNodes;
 
         SearchContext(boolean useMoveOrdering, BooleanSupplier stopRequested) {
+            this(useMoveOrdering, stopRequested, null);
+        }
+        SearchContext(boolean useMoveOrdering, BooleanSupplier stopRequested, Transpositions table) {
             this.useMoveOrdering = useMoveOrdering;
             this.stopRequested = stopRequested;
+            this.table = table;
         }
 
         void checkCancelled() {
@@ -222,6 +278,13 @@ final class Search {
      */
     static IterativeResult searchIteratively(Game state, int maxDepth,
                                              BooleanSupplier stopRequested) {
+        return searchIterativelyConfigured(state, maxDepth, stopRequested, true, ASPIRATION_WINDOW);
+    }
+
+    /** Internal ablation hook: zero window disables aspiration; no table is the original search. */
+    static IterativeResult searchIterativelyConfigured(Game state, int maxDepth,
+            BooleanSupplier stopRequested, boolean useTable, int window) {
+        if (window < 0) throw new IllegalArgumentException("window must be nonnegative");
         if (maxDepth < 1) throw new IllegalArgumentException("maxDepth must be positive");
         if (stopRequested == null) throw new IllegalArgumentException("stopRequested is null");
 
@@ -236,12 +299,27 @@ final class Search {
         int bestScore = 0;
         int completedDepth = 0;
         long totalNodes = 0;
+        Transpositions table = useTable ? TableHolder.TABLE : null;
+        if (table != null) table.begin();
         int depthLimit = Math.min(maxDepth, MAX_SEARCH_DEPTH);
         for (int depth = 1; depth <= depthLimit; depth++) {
-            SearchContext context = new SearchContext(true, stopRequested);
+            SearchContext context = new SearchContext(true, stopRequested, table);
             try {
                 int preferredMove = completedDepth == 0 ? NO_MOVE : bestMove;
-                Result candidate = searchRoot(state, depth, preferredMove, context);
+                Result candidate;
+                if (window > 0 && completedDepth >= 2 && Math.abs(bestScore) < MAX_EVALUATION) {
+                    int low = bestScore - window;
+                    int high = bestScore + window;
+                    candidate = searchRoot(state, depth, preferredMove, context, low, high);
+                    // A bound is not an exact root result. Re-search the full
+                    // window; on cancellation retain the last completed depth.
+                    if (candidate.score() <= low || candidate.score() >= high) {
+                        context.checkCancelled();
+                        candidate = searchRoot(state, depth, preferredMove, context);
+                    }
+                } else {
+                    candidate = searchRoot(state, depth, preferredMove, context);
+                }
                 // The entire root search must have returned before adoption.
                 context.checkCancelled();
                 bestMove = candidate.move();
@@ -272,6 +350,11 @@ final class Search {
 
     private static Result searchRoot(Game state, int depth, int preferredMove,
                                      SearchContext context) {
+        return searchRoot(state, depth, preferredMove, context, -INF, INF);
+    }
+
+    private static Result searchRoot(Game state, int depth, int preferredMove,
+                                     SearchContext context, int alpha, int beta) {
         context.enterNode();
         int flagWinner = flagWinner(state);
         if (flagWinner != NO_MOVE) {
@@ -284,8 +367,6 @@ final class Search {
             return new Result(NO_MOVE, -WIN_SCORE, context.visitedNodes);
         }
 
-        int alpha = -INF;
-        int beta = INF;
         int bestScore = -INF;
         int bestMove = NO_MOVE;
         int[] moves = movesForSearch(state, legalMoves, preferredMove, context);
@@ -318,18 +399,39 @@ final class Search {
         if (depth == 0) {
             return hasAnyLegalMove(state) ? Evaluation.evaluate(state) : -WIN_SCORE + ply;
         }
+        int originalAlpha = alpha, originalBeta = beta;
+        Transpositions table = context.table;
+        int slot = -1, preferredMove = NO_MOVE;
+        if (table != null) {
+            slot = Transpositions.index(state);
+            if (table.matches(state, slot)) {
+                preferredMove = table.move[slot];
+                if (table.depth[slot] == depth && table.ply[slot] == ply) {
+                    int value = table.score[slot], kind = table.bound[slot];
+                    if (kind == EXACT || (kind == LOWER && value >= beta)
+                            || (kind == UPPER && value <= alpha)) return value;
+                }
+            }
+        }
         List<Integer> legalMoves = state.moves();
         if (legalMoves.isEmpty()) return -WIN_SCORE + ply;
-
-        int bestScore = -INF;
-        int[] moves = movesForSearch(state, legalMoves, NO_MOVE, context);
+        int bestScore = -INF, bestMove = NO_MOVE;
+        int[] moves = movesForSearch(state, legalMoves, preferredMove, context);
         for (int move : moves) {
             int score = -negamax(state.play(move), depth - 1, -beta, -alpha,
                                  ply + 1, context);
-            bestScore = Math.max(bestScore, score);
+            if (score > bestScore) {
+                bestScore = score;
+                bestMove = move;
+            }
             alpha = Math.max(alpha, bestScore);
             // Remaining siblings cannot affect the ancestor's decision.
             if (alpha >= beta) break;
+        }
+        if (table != null) {
+            int kind = bestScore <= originalAlpha ? UPPER
+                    : bestScore >= originalBeta ? LOWER : EXACT;
+            table.save(state, slot, depth, ply, bestScore, bestMove, kind);
         }
         return bestScore;
     }

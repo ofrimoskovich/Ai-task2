@@ -1,0 +1,9 @@
+O1 contract smoke checks passed: 14
+Opening depth 4: full=4681, alpha-beta=432, score=0
+Oracle comparisons=870; full nodes=161060; alpha-beta nodes=70438
+O2 search checks passed: 4367
+O3 iterative deepening checks passed: 52
+O4 clock/allocation/leaf equivalence checks passed: 57161
+Cost benchmark: evaluate=190.3 ns/call, orderMoves=148.3 ns/call
+EvaluationTest passed: 358 checks
+AdvancedSearchTest: 2192 checks, ablation nodes plain=193055 table=127330 window=182396 combined=117700
