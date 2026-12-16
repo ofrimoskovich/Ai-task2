@@ -22,8 +22,10 @@ final class Evaluation {
     private static final long FILE_H = 0x8080808080808080L;
     private static final long LEFT_FILES = 0x0F0F0F0F0F0F0F0FL;
     private static final long RIGHT_FILES = 0xF0F0F0F0F0F0F0F0L;
+    private static final long RANK_2 = 0x000000000000FF00L;
+    private static final long RANK_7 = 0x00FF000000000000L;
 
-    // Tuned feature weights (initial work-plan weights refined for flag-scoring monotonicity).
+    // Tuned feature weights (refined as a design objective so typical new-flag promotions outweigh losing the pawn).
     private static final int W_MATERIAL = 100;
     private static final int W_FLAGS = 650;
     private static final int W_ADVANCEMENT = 4;
@@ -127,8 +129,9 @@ final class Evaluation {
      * <ul>
      *   <li>If occupied: scores the best runner's closeness + passed-pawn bonus + up to 2 backup candidates.</li>
      *   <li>If empty: assigns a low score (not a terminal loss), distinguishing whether a pawn
-     *       on the adjacent border file (d/e) can immediately capture across, potentially cross,
-     *       or if no border pawn exists.</li>
+     *       on the adjacent border file (d/e) can immediately capture across, potentially cross
+     *       (excluding White rank 7 / Black rank 2, which cannot cross onto the promotion rank),
+     *       or if no crossing-capable border pawn exists.</li>
      * </ul>
      */
     private static int missingFrontScore(Game state, int side) {
@@ -170,8 +173,11 @@ final class Evaluation {
         }
 
         // Empty missing front: check diagonal crossover potential between files d and e.
+        // Pawns on White's rank 7 or Black's rank 2 can never cross because opponent pawns
+        // cannot occupy the promotion rank.
         long borderFile = isLeft ? FILE_E : FILE_D;
-        long borderPawns = own & borderFile;
+        long canCrossMask = side == 0 ? ~RANK_7 : ~RANK_2;
+        long borderPawns = own & borderFile & canCrossMask;
         if (borderPawns == 0L) {
             return -5;
         }
