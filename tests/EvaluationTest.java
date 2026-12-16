@@ -131,10 +131,10 @@ public final class EvaluationTest {
         Game afterRepeatFlag = beforeRepeatFlag.play(move("a7", "a8"));
         int whiteScoreBeforeRepeat = Evaluation.evaluate(beforeRepeatFlag);
         int whiteScoreAfterRepeat = -Evaluation.evaluate(afterRepeatFlag);
-        check(whiteScoreAfterRepeat < whiteScoreBeforeRepeat,
-                "wasting a pawn on a repeat flag decreases score");
-        check(whiteScoreAfterNewFlag > whiteScoreAfterRepeat,
-                "new flag outcome strictly exceeds repeat flag outcome");
+        int newFlagDelta = whiteScoreAfterNewFlag - whiteScoreBefore;
+            int repeatFlagDelta = whiteScoreAfterRepeat - whiteScoreBeforeRepeat;
+        check(newFlagDelta > 0 && repeatFlagDelta < 0 && newFlagDelta > repeatFlagDelta,
+             "new flag move yields a positive gain while repeat flag move yields a loss");
 
         // Advancement monotonicity (same front, no captures/threats, constant mobility).
         int prev = Integer.MIN_VALUE;
