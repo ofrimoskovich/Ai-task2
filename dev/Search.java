@@ -129,15 +129,33 @@ final class Search {
         List<Integer> legal = state.moves();
         if (legal.isEmpty()) return NO_MOVE;
         if (legal.size() == 1) return legal.get(0);
+        // A proven one-ply win is optimal even if the clock would cancel
+        // depth one before it completes (cold JVM, scheduling or scarcity).
+        // Below 3 ms, prioritize the cheapest legal fallback.
+        if (remainingMs >= 3) {
+            int winning = immediateWinningMove(state, legal);
+            if (winning != NO_MOVE) return winning;
+        }
         int allocation = allocateTimeMs(state, remainingMs);
         if (allocation == 0) return legal.get(0);
-        // A few milliseconds are smaller than the process clock's observed
-        // tick on some systems; a wall guard is more conservative here and
-        // avoids initializing management beans for a nearly exhausted game.
-        LongSupplier clock = allocation < 12 ? () -> -1L : ProcessCpuClock::nowNanos;
+        // On the course's single core, monotonic elapsed time bounds process
+        // CPU for short searches. In this range, avoid expensive first-use
+        // initialization of the management bean (and charge all startup work).
+        // Larger allocations retain the process CPU clock and wall safeguard.
+        LongSupplier clock = allocation <= 80 ? () -> -1L : ProcessCpuClock::nowNanos;
         TimeBudget budget = new TimeBudget(allocation, remainingMs - CPU_RESERVE_MS, entryWall,
                 clock, System::nanoTime);
         return searchIteratively(state, MAX_SEARCH_DEPTH, budget).move();
+    }
+
+    private static int immediateWinningMove(Game state, List<Integer> legal) {
+        for (int move : legal) {
+            Game next = state.play(move);
+            int winner = flagWinner(next);
+            if (winner == state.turn()
+                    || (winner == NO_MOVE && !hasAnyLegalMove(next))) return move;
+        }
+        return NO_MOVE;
     }
 
     /**
