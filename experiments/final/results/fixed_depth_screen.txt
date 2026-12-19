@@ -1,0 +1,7 @@
+Race 14/24 white=7 black=7 wall=0.12
+Mobility 15/24 white=8 black=7 wall=0.11
+Structure 13/24 white=8 black=5 wall=0.10
+Fast 12/24 white=7 black=5 wall=0.11
+Defense 13/24 white=7 black=6 wall=0.10
+Light 15/24 white=8 black=7 wall=0.13
+search positions=30 nodes=[129358, 71003, 127091, 65047] wall ms=[38.422699, 25.562729, 35.139282, 25.212447]
