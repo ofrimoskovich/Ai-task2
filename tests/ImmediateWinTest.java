@@ -26,7 +26,9 @@ public final class ImmediateWinTest {
                     check(legal.contains(chosen), "always legal");
                     if (!winning.isEmpty()) {
                         check(winning.contains(chosen), "immediate win must not be missed at 5 ms");
-                        check(winning.contains(Agent.chooseMove(state, 250)), "immediate win at normal budget");
+                        for (int time : new int[]{3, 5, 16, 18, 19, 20, 25, 35, 50, 100, 250, 2000}) {
+                            check(winning.contains(Agent.chooseMove(state, time)), "immediate win at " + time + " ms");
+                        }
                         wins++;
                         bySide[state.turn()]++;
                         Game after = state.play(chosen);
