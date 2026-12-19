@@ -130,7 +130,16 @@ final class Search {
         if (legal.isEmpty()) return NO_MOVE;
         if (legal.size() == 1) return legal.get(0);
         int allocation = allocateTimeMs(state, remainingMs);
-        if (allocation == 0) return legal.get(0);
+        if (allocation == 0) {
+            // AI5 terminal test: a proven one-ply win is optimal. Only inspect
+            // moves here when normal search would be skipped; preserve normal
+            // search and its time allocation exactly.
+            if (remainingMs >= 3) {
+                int winning = immediateWinningMove(state, legal);
+                if (winning != NO_MOVE) return winning;
+            }
+            return legal.get(0);
+        }
         // A few milliseconds are smaller than the process clock's observed
         // tick on some systems; a wall guard is more conservative here and
         // avoids initializing management beans for a nearly exhausted game.
@@ -138,6 +147,16 @@ final class Search {
         TimeBudget budget = new TimeBudget(allocation, remainingMs - CPU_RESERVE_MS, entryWall,
                 clock, System::nanoTime);
         return searchIteratively(state, MAX_SEARCH_DEPTH, budget).move();
+    }
+
+    private static int immediateWinningMove(Game state, List<Integer> legal) {
+        for (int move : legal) {
+            Game next = state.play(move);
+            int winner = flagWinner(next);
+            if (winner == state.turn()
+                    || (winner == NO_MOVE && !hasAnyLegalMove(next))) return move;
+        }
+        return NO_MOVE;
     }
 
     /**
