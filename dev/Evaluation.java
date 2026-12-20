@@ -37,7 +37,9 @@ final class Evaluation {
     private static final int PRIO_WIN = 600_000;
     private static final int PRIO_NEW_FLAG = 500_000;
     private static final int PRIO_CAPTURE = 400_000;
+    private static final int PRIO_KILLER = 350_000;
     private static final int PRIO_MISSING_FRONT_QUIET = 300_000;
+    private static final int MAX_HISTORY_BONUS = 30_000;
     private static final int PRIO_OTHER_QUIET = 200_000;
     private static final int PRIO_REPEAT_FLAG = 100_000;
 
@@ -230,11 +232,35 @@ final class Evaluation {
     }
 
     /**
+     * Returns true if {@code move} is a quiet non-promotion advance (neither a capture
+     * nor reaching the promotion rank), eligible for killer/history heuristics.
+     */
+    static boolean isQuietNonPromotion(Game state, int move) {
+        int to = move & 63;
+        int side = state.turn();
+        boolean promotes = side == 0 ? (to >= 56) : (to < 8);
+        if (promotes) {
+            return false;
+        }
+        long opp = side == 0 ? state.black() : state.white();
+        return (opp & (1L << to)) == 0L;
+    }
+
+    /**
      * Orders {@code legalMoves} from highest to lowest tactical priority to improve
      * alpha-beta pruning. Places {@code preferredMove} first if and only if it is legal.
      * Never mutates {@code legalMoves}; deterministic tie-breaking by move encoding.
      */
     static int[] orderMoves(Game state, List<Integer> legalMoves, int preferredMove) {
+        return orderMoves(state, legalMoves, preferredMove, -1, -1, null);
+    }
+
+    /**
+     * Orders {@code legalMoves} with optional AI5 killer-move and history heuristics
+     * for quiet moves, preserving tactical tiers and deterministic tie-breaking.
+     */
+    static int[] orderMoves(Game state, List<Integer> legalMoves, int preferredMove,
+                            int killer1, int killer2, int[] history) {
         int n = legalMoves.size();
         if (n == 0) {
             return new int[0];
@@ -261,8 +287,12 @@ final class Evaluation {
             startSort = 1;
         }
 
+        long oppAttacks = state.turn() == 0
+                ? (((state.black() & ~FILE_A) >>> 9) | ((state.black() & ~FILE_H) >>> 7))
+                : (((state.white() & ~FILE_A) << 7) | ((state.white() & ~FILE_H) << 9));
+
         for (int i = startSort; i < n; i++) {
-            priorities[i] = movePriority(state, ordered[i]);
+            priorities[i] = movePriority(state, ordered[i], oppAttacks, killer1, killer2, history);
         }
 
         // Insertion sort on small primitive arrays avoids boxing overhead.
@@ -285,9 +315,10 @@ final class Evaluation {
     /**
      * Heuristic priority of a legal move (highest to lowest):
      * immediate win (2nd flag or opponent immobilized) > new missing flag >
-     * capture > missing-front advance > other quiet advance > wasteful repeat flag.
+     * capture > killer move > missing-front advance > other quiet advance > repeat flag.
      */
-    private static int movePriority(Game state, int move) {
+    private static int movePriority(Game state, int move, long oppAttacks,
+                                    int killer1, int killer2, int[] history) {
         int from = move >>> 6;
         int to = move & 63;
         long src = 1L << from;
@@ -358,14 +389,19 @@ final class Evaluation {
             return PRIO_REPEAT_FLAG;
         }
 
-        long oppAttacks = side == 0
-                ? (((black & ~FILE_A) >>> 9) | ((black & ~FILE_H) >>> 7))
-                : (((white & ~FILE_A) << 7) | ((white & ~FILE_H) << 9));
+        if (move == killer1) {
+            return PRIO_KILLER + 1;
+        }
+        if (move == killer2) {
+            return PRIO_KILLER;
+        }
+
         int safeBonus = (oppAttacks & dst) == 0L ? 1_000 : 0;
+        int historyBonus = history != null ? Math.min(history[move], MAX_HISTORY_BONUS) : 0;
 
         if (missingTargetFront) {
-            return PRIO_MISSING_FRONT_QUIET + 2_000 * ownProgress + safeBonus;
+            return PRIO_MISSING_FRONT_QUIET + 2_000 * ownProgress + safeBonus + historyBonus;
         }
-        return PRIO_OTHER_QUIET + 1_000 * ownProgress + safeBonus;
+        return PRIO_OTHER_QUIET + 1_000 * ownProgress + safeBonus + historyBonus;
     }
 }
