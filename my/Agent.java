@@ -28,22 +28,24 @@ final class Search {
     private static final BooleanSupplier NEVER_STOP = () -> false;
     // Wins are much larger than the bounded nonterminal evaluation.
     private static final int MAX_EVALUATION = 10_000;
-    // AI5: a bounded transposition table + previous-iteration aspiration window.
+    // AI5: bounded transposition table, aspiration windows, PVS, killers & history.
     private static final int ASPIRATION_WINDOW = 120;
+    private static final int PVS_MIN_DEPTH = 4;
+    private static final int MAX_HISTORY_SCORE = 30_000;
     private static final int TT_BITS = 16;
     private static final int EXACT = 1, LOWER = 2, UPPER = 3;
 
     /**
-     * Direct-mapped, collision-checked table. Only equal-depth, equal-ply
-     * entries may affect scores: heuristic horizons and mate distance matter.
-     * Shallower entries supply a move only. Epochs isolate independent roots.
-     * The competition adapter calls chooseMove serially; no background work.
+     * Direct-mapped, collision-checked table with ply-normalized terminal scores.
+     * Equal-depth entries (and shallower proven EXACT terminal entries) may affect
+     * scores while preserving exact minimax values and mate distances.
+     * Shallower nonterminal entries supply a hash move only. Epochs isolate roots.
      */
     private static final class Transpositions {
         private static final int SIZE = 1 << TT_BITS;
         final long[] white = new long[SIZE], black = new long[SIZE];
         final int[] tag = new int[SIZE], epoch = new int[SIZE], depth = new int[SIZE],
-                ply = new int[SIZE], score = new int[SIZE], move = new int[SIZE], bound = new int[SIZE];
+                score = new int[SIZE], move = new int[SIZE], bound = new int[SIZE];
         int generation;
         void begin() {
             if (++generation == 0) {
@@ -66,12 +68,12 @@ final class Search {
             return epoch[i] == generation && white[i] == s.white()
                     && black[i] == s.black() && tag[i] == metadata(s);
         }
-        void save(Game s, int i, int d, int p, int value, int bestMove, int kind) {
+        void save(Game s, int i, int d, int value, int bestMove, int kind) {
             // Prefer a deeper result for a matching position; different positions
             // may replace it (no correctness dependence on a cache hit).
             if (matches(s, i) && depth[i] > d) return;
             white[i] = s.white(); black[i] = s.black(); tag[i] = metadata(s);
-            depth[i] = d; ply[i] = p; score[i] = value;
+            depth[i] = d; score[i] = value;
             move[i] = bestMove; bound[i] = kind; epoch[i] = generation;
         }
     }
@@ -101,20 +103,50 @@ final class Search {
         }
     }
 
-    /** Per-search state, so node counts cannot leak between calls. */
+    /** Per-search state, so node counts and heuristics cannot leak between calls. */
     private static final class SearchContext {
         final boolean useMoveOrdering;
         final BooleanSupplier stopRequested;
         final Transpositions table;
+        final int[] killer1;
+        final int[] killer2;
+        final int[][] history;
         long visitedNodes;
 
         SearchContext(boolean useMoveOrdering, BooleanSupplier stopRequested) {
-            this(useMoveOrdering, stopRequested, null);
+            this(useMoveOrdering, stopRequested, null, null);
         }
-        SearchContext(boolean useMoveOrdering, BooleanSupplier stopRequested, Transpositions table) {
+
+        SearchContext(boolean useMoveOrdering, BooleanSupplier stopRequested,
+                      Transpositions table, int[][] history) {
             this.useMoveOrdering = useMoveOrdering;
             this.stopRequested = stopRequested;
             this.table = table;
+            this.history = history;
+            if (useMoveOrdering) {
+                this.killer1 = new int[MAX_SEARCH_DEPTH];
+                this.killer2 = new int[MAX_SEARCH_DEPTH];
+                java.util.Arrays.fill(this.killer1, NO_MOVE);
+                java.util.Arrays.fill(this.killer2, NO_MOVE);
+            } else {
+                this.killer1 = null;
+                this.killer2 = null;
+            }
+        }
+
+        void recordCutoff(Game state, int move, int depth, int ply) {
+            if (!useMoveOrdering || !Evaluation.isQuietNonPromotion(state, move)) {
+                return;
+            }
+            if (ply >= 0 && ply < MAX_SEARCH_DEPTH && killer1[ply] != move) {
+                killer2[ply] = killer1[ply];
+                killer1[ply] = move;
+            }
+            if (history != null) {
+                int side = state.turn();
+                int updated = history[side][move] + depth * depth;
+                history[side][move] = Math.min(updated, MAX_HISTORY_SCORE);
+            }
         }
 
         void checkCancelled() {
@@ -329,9 +361,10 @@ final class Search {
         long totalNodes = 0;
         Transpositions table = useTable ? TableHolder.TABLE : null;
         if (table != null) table.begin();
+        int[][] history = new int[2][4096];
         int depthLimit = Math.min(maxDepth, MAX_SEARCH_DEPTH);
         for (int depth = 1; depth <= depthLimit; depth++) {
-            SearchContext context = new SearchContext(true, stopRequested, table);
+            SearchContext context = new SearchContext(true, stopRequested, table, history);
             try {
                 int preferredMove = completedDepth == 0 ? NO_MOVE : bestMove;
                 Result candidate;
@@ -397,11 +430,22 @@ final class Search {
 
         int bestScore = -INF;
         int bestMove = NO_MOVE;
-        int[] moves = movesForSearch(state, legalMoves, preferredMove, context);
+        int[] moves = movesForSearch(state, legalMoves, preferredMove, 0, context);
+        boolean usePvs = context.useMoveOrdering && depth >= PVS_MIN_DEPTH;
+        boolean firstMove = true;
         for (int move : moves) {
+            Game child = state.play(move);
             // A child is evaluated from its own (opposite) point of view.
-            int score = -negamax(state.play(move), depth - 1, -beta, -alpha,
-                                 1, context);
+            int score;
+            if (usePvs && !firstMove) {
+                score = -negamax(child, depth - 1, -alpha - 1, -alpha, 1, context);
+                if (score > alpha && score < beta) {
+                    score = -negamax(child, depth - 1, -beta, -alpha, 1, context);
+                }
+            } else {
+                score = -negamax(child, depth - 1, -beta, -alpha, 1, context);
+            }
+            firstMove = false;
             if (score > bestScore) {
                 bestScore = score;
                 bestMove = move;
@@ -434,34 +478,66 @@ final class Search {
             slot = Transpositions.index(state);
             if (table.matches(state, slot)) {
                 preferredMove = table.move[slot];
-                if (table.depth[slot] == depth && table.ply[slot] == ply) {
-                    int value = table.score[slot], kind = table.bound[slot];
+                int entryDepth = table.depth[slot];
+                int rawScore = table.score[slot];
+                int kind = table.bound[slot];
+                if (entryDepth == depth) {
+                    int value = scoreFromTT(rawScore, ply);
                     if (kind == EXACT || (kind == LOWER && value >= beta)
                             || (kind == UPPER && value <= alpha)) return value;
+                } else if (entryDepth < depth && kind == EXACT
+                        && Math.abs(rawScore) > MAX_EVALUATION) {
+                    return scoreFromTT(rawScore, ply);
                 }
             }
         }
         List<Integer> legalMoves = state.moves();
         if (legalMoves.isEmpty()) return -WIN_SCORE + ply;
         int bestScore = -INF, bestMove = NO_MOVE;
-        int[] moves = movesForSearch(state, legalMoves, preferredMove, context);
+        int[] moves = movesForSearch(state, legalMoves, preferredMove, ply, context);
+        boolean usePvs = context.useMoveOrdering && depth >= PVS_MIN_DEPTH;
+        boolean firstMove = true;
         for (int move : moves) {
-            int score = -negamax(state.play(move), depth - 1, -beta, -alpha,
-                                 ply + 1, context);
+            Game child = state.play(move);
+            int score;
+            if (usePvs && !firstMove) {
+                score = -negamax(child, depth - 1, -alpha - 1, -alpha, ply + 1, context);
+                if (score > alpha && score < beta) {
+                    score = -negamax(child, depth - 1, -beta, -alpha, ply + 1, context);
+                }
+            } else {
+                score = -negamax(child, depth - 1, -beta, -alpha, ply + 1, context);
+            }
+            firstMove = false;
             if (score > bestScore) {
                 bestScore = score;
                 bestMove = move;
             }
             alpha = Math.max(alpha, bestScore);
             // Remaining siblings cannot affect the ancestor's decision.
-            if (alpha >= beta) break;
+            if (alpha >= beta) {
+                context.recordCutoff(state, move, depth, ply);
+                break;
+            }
         }
         if (table != null) {
             int kind = bestScore <= originalAlpha ? UPPER
                     : bestScore >= originalBeta ? LOWER : EXACT;
-            table.save(state, slot, depth, ply, bestScore, bestMove, kind);
+            table.save(state, slot, depth, scoreToTT(bestScore, ply), bestMove, kind);
         }
         return bestScore;
+    }
+
+    private static int scoreToTT(int score, int ply) {
+        if (score > MAX_EVALUATION) return score + ply;
+        if (score < -MAX_EVALUATION) return score - ply;
+        return score;
+    }
+
+    private static int scoreFromTT(int score, int ply) {
+        if (score > MAX_EVALUATION) return score - ply;
+        if (score < -MAX_EVALUATION) return score + ply;
+        return score;
     }
 
     /** Equivalent to !Game.moves().isEmpty(); engine remains authoritative for moves.
@@ -494,9 +570,14 @@ final class Search {
     }
 
     private static int[] movesForSearch(Game state, List<Integer> legalMoves,
-                                       int preferredMove, SearchContext context) {
+                                       int preferredMove, int ply, SearchContext context) {
         if (context.useMoveOrdering) {
-            return Evaluation.orderMoves(state, legalMoves, preferredMove);
+            int k1 = (context.killer1 != null && ply >= 0 && ply < MAX_SEARCH_DEPTH)
+                    ? context.killer1[ply] : NO_MOVE;
+            int k2 = (context.killer2 != null && ply >= 0 && ply < MAX_SEARCH_DEPTH)
+                    ? context.killer2[ply] : NO_MOVE;
+            int[] sideHistory = context.history != null ? context.history[state.turn()] : null;
+            return Evaluation.orderMoves(state, legalMoves, preferredMove, k1, k2, sideHistory);
         }
         int[] moves = new int[legalMoves.size()];
         for (int i = 0; i < legalMoves.size(); i++) moves[i] = legalMoves.get(i);
@@ -541,7 +622,9 @@ final class Evaluation {
     private static final int PRIO_WIN = 600_000;
     private static final int PRIO_NEW_FLAG = 500_000;
     private static final int PRIO_CAPTURE = 400_000;
+    private static final int PRIO_KILLER = 350_000;
     private static final int PRIO_MISSING_FRONT_QUIET = 300_000;
+    private static final int MAX_HISTORY_BONUS = 30_000;
     private static final int PRIO_OTHER_QUIET = 200_000;
     private static final int PRIO_REPEAT_FLAG = 100_000;
 
@@ -734,11 +817,35 @@ final class Evaluation {
     }
 
     /**
+     * Returns true if {@code move} is a quiet non-promotion advance (neither a capture
+     * nor reaching the promotion rank), eligible for killer/history heuristics.
+     */
+    static boolean isQuietNonPromotion(Game state, int move) {
+        int to = move & 63;
+        int side = state.turn();
+        boolean promotes = side == 0 ? (to >= 56) : (to < 8);
+        if (promotes) {
+            return false;
+        }
+        long opp = side == 0 ? state.black() : state.white();
+        return (opp & (1L << to)) == 0L;
+    }
+
+    /**
      * Orders {@code legalMoves} from highest to lowest tactical priority to improve
      * alpha-beta pruning. Places {@code preferredMove} first if and only if it is legal.
      * Never mutates {@code legalMoves}; deterministic tie-breaking by move encoding.
      */
     static int[] orderMoves(Game state, List<Integer> legalMoves, int preferredMove) {
+        return orderMoves(state, legalMoves, preferredMove, -1, -1, null);
+    }
+
+    /**
+     * Orders {@code legalMoves} with optional AI5 killer-move and history heuristics
+     * for quiet moves, preserving tactical tiers and deterministic tie-breaking.
+     */
+    static int[] orderMoves(Game state, List<Integer> legalMoves, int preferredMove,
+                            int killer1, int killer2, int[] history) {
         int n = legalMoves.size();
         if (n == 0) {
             return new int[0];
@@ -765,8 +872,12 @@ final class Evaluation {
             startSort = 1;
         }
 
+        long oppAttacks = state.turn() == 0
+                ? (((state.black() & ~FILE_A) >>> 9) | ((state.black() & ~FILE_H) >>> 7))
+                : (((state.white() & ~FILE_A) << 7) | ((state.white() & ~FILE_H) << 9));
+
         for (int i = startSort; i < n; i++) {
-            priorities[i] = movePriority(state, ordered[i]);
+            priorities[i] = movePriority(state, ordered[i], oppAttacks, killer1, killer2, history);
         }
 
         // Insertion sort on small primitive arrays avoids boxing overhead.
@@ -789,9 +900,10 @@ final class Evaluation {
     /**
      * Heuristic priority of a legal move (highest to lowest):
      * immediate win (2nd flag or opponent immobilized) > new missing flag >
-     * capture > missing-front advance > other quiet advance > wasteful repeat flag.
+     * capture > killer move > missing-front advance > other quiet advance > repeat flag.
      */
-    private static int movePriority(Game state, int move) {
+    private static int movePriority(Game state, int move, long oppAttacks,
+                                    int killer1, int killer2, int[] history) {
         int from = move >>> 6;
         int to = move & 63;
         long src = 1L << from;
@@ -862,14 +974,19 @@ final class Evaluation {
             return PRIO_REPEAT_FLAG;
         }
 
-        long oppAttacks = side == 0
-                ? (((black & ~FILE_A) >>> 9) | ((black & ~FILE_H) >>> 7))
-                : (((white & ~FILE_A) << 7) | ((white & ~FILE_H) << 9));
+        if (move == killer1) {
+            return PRIO_KILLER + 1;
+        }
+        if (move == killer2) {
+            return PRIO_KILLER;
+        }
+
         int safeBonus = (oppAttacks & dst) == 0L ? 1_000 : 0;
+        int historyBonus = history != null ? Math.min(history[move], MAX_HISTORY_BONUS) : 0;
 
         if (missingTargetFront) {
-            return PRIO_MISSING_FRONT_QUIET + 2_000 * ownProgress + safeBonus;
+            return PRIO_MISSING_FRONT_QUIET + 2_000 * ownProgress + safeBonus + historyBonus;
         }
-        return PRIO_OTHER_QUIET + 1_000 * ownProgress + safeBonus;
+        return PRIO_OTHER_QUIET + 1_000 * ownProgress + safeBonus + historyBonus;
     }
 }
